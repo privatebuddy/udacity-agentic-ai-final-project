@@ -1,0 +1,50 @@
+%% Beaver's Choice / Munder Difflin - Multi-Agent Workflow
+%% 4 agents (max 5 allowed): 1 Orchestrator + 3 Workers, built with smolagents.
+%% Each tool is labeled with the starter-code helper function(s) it wraps.
+flowchart TB
+    CUST([" Customer request<br/>+ request date "]):::io --> ORCH
+    ORCH ==> OUT([" Customer-facing reply:<br/>itemized quote, discount rationale,<br/>delivery date, or clear reason<br/>an item cannot be fulfilled "]):::io
+
+    ORCH["<b>Orchestrator Agent</b> — CodeAgent<br/>Parses request &amp; date, normalizes item names,<br/>delegates to the three workers, composes the<br/>final reply. Never leaks internal data."]:::agent
+    THC["<b>Tool:</b> financial_health_check<br/><i>generate_financial_report + get_cash_balance</i><br/>internal solvency check"]:::tool
+    ORCH -.-> THC
+
+    %% Delegation (down) and results (up)
+    ORCH -->|"1 - check &amp; restock"| INV
+    ORCH -->|"2 - price the order"| QUO
+    ORCH -->|"3 - finalize sale"| SAL
+    INV -. "stock / restock result" .-> ORCH
+    QUO -. "itemized quote" .-> ORCH
+    SAL -. "confirmation + delivery" .-> ORCH
+
+    subgraph WORKERS ["Worker Agents (ToolCallingAgent)"]
+        direction TB
+        INV["<b>Inventory Agent</b><br/>Checks stock, reorders shortfalls"]:::agent
+        QUO["<b>Quoting Agent</b><br/>Itemized quotes + bulk discounts"]:::agent
+        SAL["<b>Sales / Ordering Agent</b><br/>Delivery check + finalize sale"]:::agent
+
+        INV --- T1["<b>get_inventory_report</b><br/><i>get_all_inventory</i>"]:::tool
+        INV --- T2["<b>check_stock</b><br/><i>get_stock_level</i>"]:::tool
+        INV --- T3["<b>restock_item</b><br/><i>get_supplier_delivery_date +<br/>get_cash_balance + create_transaction</i>"]:::tool
+
+        QUO --- T4["<b>search_similar_quotes</b><br/><i>search_quote_history</i>"]:::tool
+        QUO --- T5["<b>calculate_quote</b><br/><i>get_stock_level</i> + discount tiers"]:::tool
+
+        SAL --- T6["<b>get_delivery_estimate</b><br/><i>get_supplier_delivery_date</i>"]:::tool
+        SAL --- T7["<b>finalize_sale</b><br/><i>create_transaction + get_cash_balance</i>"]:::tool
+    end
+
+    DB[("Munder Difflin SQLite DB<br/>transactions | inventory | quotes | quote_requests")]:::data
+    T1 --- DB
+    T2 --- DB
+    T3 --- DB
+    T4 --- DB
+    T5 --- DB
+    T6 --- DB
+    T7 --- DB
+    THC --- DB
+
+    classDef agent fill:#1f6feb,stroke:#0b3d91,color:#ffffff;
+    classDef tool fill:#e8f0fe,stroke:#1f6feb,color:#0b2b6b;
+    classDef data fill:#fff3cd,stroke:#d39e00,color:#5c4400;
+    classDef io fill:#d4edda,stroke:#28a745,color:#14532d;
