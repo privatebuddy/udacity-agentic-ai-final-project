@@ -76,3 +76,6 @@ dmypy.json
 # Secrets / local config
 *.local
 secrets.json
+
+# Generated SQLite DB (rebuilt by init_database on every run)
+munder_difflin.db

@@ -588,23 +588,396 @@ def search_quote_history(search_terms: List[str], limit: int = 5) -> List[Dict]:
 ########################
 
 
-# Set up and load your env parameters and instantiate your model.
+# ---------------------------------------------------------------------------
+# Environment + model setup
+# ---------------------------------------------------------------------------
+import re
+import difflib
+from smolagents import CodeAgent, ToolCallingAgent, tool, OpenAIServerModel
+
+# Load environment variables (UDACITY_OPENAI_API_KEY, optional MODEL_ID) from .env
+dotenv.load_dotenv()
+
+# OpenAI-compatible endpoint provided by Udacity/Vocareum (see README.md)
+OPENAI_BASE_URL = "https://openai.vocareum.com/v1"
+# Model is configurable via MODEL_ID; gpt-4o-mini is a good, inexpensive default.
+MODEL_ID = os.getenv("MODEL_ID", "gpt-4o-mini")
+# NOTE: the key is read from the environment / .env file - never hardcoded.
+OPENAI_API_KEY = os.getenv("UDACITY_OPENAI_API_KEY")
+
+if not OPENAI_API_KEY:
+    # The module still imports (so tools/tests can run offline); the placeholder
+    # only fails if an agent actually tries to call the LLM.
+    print(
+        "WARN: UDACITY_OPENAI_API_KEY is not set. The agents will import fine, but "
+        "any live LLM call will fail until you add the key to your .env file."
+    )
 
 
-"""Set up tools for your agents to use, these should be methods that combine the database functions above
- and apply criteria to them to ensure that the flow of the system is correct."""
+def _build_model() -> OpenAIServerModel:
+    """Instantiate the shared OpenAI-compatible chat model used by every agent."""
+    return OpenAIServerModel(
+        model_id=MODEL_ID,
+        api_base=OPENAI_BASE_URL,
+        # Fall back to a clearly-invalid placeholder so module import never crashes
+        # when the key is missing; real requests then surface a normal auth error.
+        api_key=OPENAI_API_KEY or "MISSING_KEY",
+    )
 
 
-# Tools for inventory agent
+# ---------------------------------------------------------------------------
+# Orchestrator helper tool (NOT a database tool)
+# ---------------------------------------------------------------------------
+@tool
+def match_item_name(description: str) -> dict:
+    """Match a free-text product description to the single closest catalog item.
+
+    This is the critical name-normalisation step. `create_transaction` and
+    `get_stock_level` look items up by an EXACT string, so a customer phrase such
+    as "A4 glossy paper" must be resolved to the verbatim catalog name
+    ("Glossy paper") before any database tool is called, or the lookup silently
+    finds the wrong row (or none). Matching combines word-overlap scoring with
+    difflib's character-level similarity ratio and returns the best candidate
+    from `paper_supplies`.
+
+    Args:
+        description: The customer's free-text description of ONE product
+            (e.g. "500 sheets of colorful poster paper" or "heavy cardstock").
+
+    Returns:
+        dict: {"item_name": exact catalog name, "unit_price": float,
+               "category": str, "confidence": float in [0, 1]}.
+    """
+    text_desc = description.lower()
+    # Tokenise the query into words; shared keywords are the strongest signal for
+    # identifying the product, so we score them separately from raw similarity.
+    desc_words = set(re.findall(r"[a-z0-9]+", text_desc))
+
+    best_item = paper_supplies[0]
+    best_score = -1.0
+    for item in paper_supplies:
+        name = item["item_name"].lower()
+        name_words = set(re.findall(r"[a-z0-9]+", name))
+        # Word-overlap: fraction of the catalog name's words present in the query.
+        overlap = len(name_words & desc_words) / max(len(name_words), 1)
+        # Character-level similarity catches near-spellings and word ordering.
+        ratio = difflib.SequenceMatcher(None, name, text_desc).ratio()
+        # Weight overlap higher than raw similarity - matching keywords matters most.
+        score = 0.7 * overlap + 0.3 * ratio
+        if score > best_score:
+            best_score = score
+            best_item = item
+
+    return {
+        "item_name": best_item["item_name"],
+        "unit_price": float(best_item["unit_price"]),
+        "category": best_item["category"],
+        "confidence": round(float(best_score), 3),
+    }
 
 
-# Tools for quoting agent
+# ---------------------------------------------------------------------------
+# Inventory agent tools (thin wrappers around the database helpers)
+# ---------------------------------------------------------------------------
+@tool
+def check_all_inventory(as_of_date: str) -> dict:
+    """Return a snapshot of every in-stock item as of a given date.
+
+    Args:
+        as_of_date: ISO date (YYYY-MM-DD) used as the inventory cutoff.
+
+    Returns:
+        dict: Mapping of exact item name -> units currently in stock.
+    """
+    return get_all_inventory(as_of_date)
 
 
-# Tools for ordering agent
+@tool
+def check_stock_level(item_name: str, as_of_date: str) -> int:
+    """Return the units of one item in stock as of a given date.
+
+    Args:
+        item_name: EXACT catalog item name (resolve with `match_item_name` first).
+        as_of_date: ISO date (YYYY-MM-DD) used as the cutoff.
+
+    Returns:
+        int: Net units in stock (0 if the item was never stocked).
+    """
+    stock_df = get_stock_level(item_name, as_of_date)
+    if stock_df.empty:
+        return 0
+    return int(stock_df["current_stock"].iloc[0])
 
 
-# Set up your agents and create an orchestration agent that will manage them.
+@tool
+def estimate_delivery_date(input_date_str: str, quantity: int) -> str:
+    """Estimate the supplier delivery date for an order of a given size.
+
+    Larger orders take longer to arrive. Used by the inventory agent to plan
+    restock timing and by the quoting agent to sanity-check whether the
+    customer's requested date is achievable.
+
+    Args:
+        input_date_str: Order/start date in ISO format (YYYY-MM-DD).
+        quantity: Number of units being ordered.
+
+    Returns:
+        str: Estimated delivery date in ISO format (YYYY-MM-DD).
+    """
+    return get_supplier_delivery_date(input_date_str, quantity)
+
+
+@tool
+def check_cash_balance(as_of_date: str) -> float:
+    """Return the company cash balance as of a given date.
+
+    Args:
+        as_of_date: ISO date (YYYY-MM-DD) used as the cutoff.
+
+    Returns:
+        float: Net cash available.
+    """
+    return float(get_cash_balance(as_of_date))
+
+
+@tool
+def place_stock_order(item_name: str, quantity: int, unit_cost: float, date: str) -> str:
+    """Place a supplier restock order, but only if the company can afford it.
+
+    Records a 'stock_orders' transaction for `item_name`. Before writing, it reads
+    the current cash balance and REFUSES the order when the purchase cost would
+    drive cash negative (the reorder guard). A low-cash company may therefore be
+    unable to restock, which can in turn force the quoting agent to reject.
+
+    Args:
+        item_name: EXACT catalog item name.
+        quantity: Units to reorder from the supplier.
+        unit_cost: Per-unit purchase cost (the catalog unit price).
+        date: Order date in ISO format (YYYY-MM-DD).
+
+    Returns:
+        str: Confirmation with the expected delivery date, or a refusal reason.
+    """
+    total_cost = float(quantity) * float(unit_cost)
+    available_cash = get_cash_balance(date)
+    # Reorder guard: never spend more cash than the company currently holds.
+    if total_cost > available_cash:
+        return (
+            f"REORDER DECLINED for {quantity} x '{item_name}': cost ${total_cost:.2f} "
+            f"exceeds available cash ${available_cash:.2f}."
+        )
+    create_transaction(item_name, "stock_orders", quantity, total_cost, date)
+    delivery_date = get_supplier_delivery_date(date, quantity)
+    return (
+        f"REORDER PLACED: {quantity} x '{item_name}' for ${total_cost:.2f}; "
+        f"expected delivery {delivery_date}."
+    )
+
+
+# ---------------------------------------------------------------------------
+# Quoting agent tools
+# ---------------------------------------------------------------------------
+@tool
+def lookup_quote_history(search_terms: list, limit: int = 5) -> list:
+    """Look up similar past quotes to inform pricing and bulk-discount decisions.
+
+    Args:
+        search_terms: Keywords to match against past requests/explanations
+            (e.g. ["cardstock", "bulk", "party"]).
+        limit: Maximum number of historical quotes to return.
+
+    Returns:
+        list: Matching historical quote records (amount, explanation, metadata).
+    """
+    return search_quote_history(search_terms, limit)
+
+
+# ---------------------------------------------------------------------------
+# Sales / transaction agent tools
+# ---------------------------------------------------------------------------
+@tool
+def record_sale(item_name: str, quantity: int, total_price: float, date: str) -> str:
+    """Record a confirmed sale for one approved line item.
+
+    Only call this AFTER the quoting agent has approved the order. Writes a
+    'sales' transaction, which both books revenue and decrements stock.
+
+    Args:
+        item_name: EXACT catalog item name.
+        quantity: Units sold to the customer.
+        total_price: Total charged for this line item (after any discount).
+        date: Sale date in ISO format (YYYY-MM-DD).
+
+    Returns:
+        str: Confirmation including the new transaction id.
+    """
+    tx_id = create_transaction(item_name, "sales", quantity, total_price, date)
+    return f"SALE RECORDED (tx #{tx_id}): {quantity} x '{item_name}' for ${total_price:.2f}."
+
+
+@tool
+def get_financial_summary(as_of_date: str) -> dict:
+    """Confirm the company's cash/asset position after finalising an order.
+
+    Returns only high-level totals so no internal detail (profit margins, top
+    sellers) can leak into customer-facing text.
+
+    Args:
+        as_of_date: ISO date (YYYY-MM-DD) for the report.
+
+    Returns:
+        dict: {"cash_balance": float, "inventory_value": float, "total_assets": float}.
+    """
+    report = generate_financial_report(as_of_date)
+    return {
+        "cash_balance": round(float(report["cash_balance"]), 2),
+        "inventory_value": round(float(report["inventory_value"]), 2),
+        "total_assets": round(float(report["total_assets"]), 2),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Agents: 1 orchestrator (CodeAgent) + 3 workers (ToolCallingAgent) = 4 total
+# ---------------------------------------------------------------------------
+_ORCHESTRATOR = None  # cached singleton so the agent graph is built only once
+
+
+def _build_orchestrator() -> CodeAgent:
+    """Construct the 4-agent system and return the orchestrator.
+
+    The orchestrator owns no database tools; it only normalises item names
+    (`match_item_name`) and delegates to the three worker agents in a fixed
+    order: inventory -> quoting -> (if approved) sales.
+    """
+    model = _build_model()
+
+    inventory_agent = ToolCallingAgent(
+        tools=[
+            check_all_inventory,
+            check_stock_level,
+            estimate_delivery_date,
+            check_cash_balance,
+            place_stock_order,
+        ],
+        model=model,
+        name="inventory_agent",
+        description=(
+            "Checks stock for each requested item as of the request date. For any "
+            "item short on stock it checks the cash balance and, only if affordable, "
+            "places a supplier reorder (never letting cash go negative), then reports "
+            "the resulting availability and delivery timeline. Input: the exact item "
+            "names, quantities, unit prices and request date. Output: per-item stock "
+            "status, any reorders placed, and earliest fulfilment dates."
+        ),
+        max_steps=12,
+    )
+
+    quoting_agent = ToolCallingAgent(
+        tools=[lookup_quote_history, estimate_delivery_date],
+        model=model,
+        name="quoting_agent",
+        description=(
+            "The SINGLE decision point that approves or rejects an order. Prices each "
+            "line item from its unit price, applies a bulk discount for large orders "
+            "(informed by similar past quotes via lookup_quote_history), and compares "
+            "the achievable delivery date against the customer's requested date. "
+            "Approves with a total price and a short rationale, or rejects with a clear "
+            "reason. The ONLY valid rejection reasons are insufficient stock and/or an "
+            "impossible delivery timeline. Input: items, quantities, unit prices, the "
+            "inventory agent's findings, and the customer's requested date."
+        ),
+        max_steps=12,
+    )
+
+    sales_agent = ToolCallingAgent(
+        tools=[record_sale, get_financial_summary],
+        model=model,
+        name="sales_agent",
+        description=(
+            "Runs ONLY after the quoting agent approves. Records one 'sales' "
+            "transaction per approved line item using record_sale, then calls "
+            "get_financial_summary to confirm the updated cash/inventory state. "
+            "Input: approved items, quantities, per-item prices and the date. "
+            "Output: a confirmation of the booked sale(s)."
+        ),
+        max_steps=12,
+    )
+
+    orchestrator = CodeAgent(
+        tools=[match_item_name],
+        model=model,
+        managed_agents=[inventory_agent, quoting_agent, sales_agent],
+        additional_authorized_imports=["re", "json", "math"],
+        max_steps=18,
+        name="orchestrator",
+        description="Coordinates the paper-company quoting workflow end to end.",
+    )
+    return orchestrator
+
+
+def get_orchestrator() -> CodeAgent:
+    """Return the cached orchestrator, building the agent system on first use."""
+    global _ORCHESTRATOR
+    if _ORCHESTRATOR is None:
+        _ORCHESTRATOR = _build_orchestrator()
+    return _ORCHESTRATOR
+
+
+# Instructions the orchestrator follows for EVERY customer request. Kept explicit
+# so the fixed pipeline (parse -> match -> inventory -> quote -> sales) is honoured
+# and no internal-only data leaks into the customer-facing reply.
+ORCHESTRATOR_INSTRUCTIONS = """You are the orchestrator for the Beaver's Choice Paper Company.
+Handle the customer request below by following these steps EXACTLY:
+
+1. Read the request text and extract each requested line item as
+   {{"description": <text>, "quantity": <int>}}. The request date appears as
+   "(Date of request: YYYY-MM-DD)"; use it as `as_of_date` for every tool call.
+2. For EACH line item, call `match_item_name(description)` to resolve the exact
+   catalog name, unit price and category. Always use the returned exact item_name
+   in every downstream step - the database only matches verbatim names.
+3. Call `inventory_agent` with the matched items (exact names, quantities, unit
+   prices) and the request date. Ask it for per-item stock status, whether any
+   reorder was placed, and the earliest fulfilment date for each item.
+4. Call `quoting_agent` with the items, quantities, unit prices, the inventory
+   agent's findings, and the customer's requested delivery date. It must either
+   APPROVE (returning a total price + rationale, with a bulk discount for large
+   orders) or REJECT (with a clear reason - only insufficient stock and/or an
+   impossible timeline are valid reasons).
+5. If and ONLY if the quote is APPROVED, call `sales_agent` with the approved
+   items, quantities, per-item prices and the date to record the sale(s).
+6. Return a single customer-facing message via final_answer that includes: the
+   items and quantities, the total price and any discount rationale, and the
+   delivery date - OR, if rejected, a clear explanation of why. Do NOT include
+   internal data such as profit margins, raw error messages, cash balances, or
+   other customers' information.
+
+Customer request:
+{request}
+"""
+
+
+def call_your_multi_agent_system(request_with_date: str) -> str:
+    """Run the full multi-agent pipeline for one customer request.
+
+    Args:
+        request_with_date: The raw customer request text with the request date
+            appended as "(Date of request: YYYY-MM-DD)".
+
+    Returns:
+        str: The final customer-facing response (quote confirmation or rejection).
+    """
+    orchestrator = get_orchestrator()
+    task = ORCHESTRATOR_INSTRUCTIONS.format(request=request_with_date)
+    try:
+        result = orchestrator.run(task)
+        return str(result)
+    except Exception as exc:
+        # Never surface stack traces or internal errors to the customer.
+        print(f"ERROR (multi-agent system): {exc}")
+        return (
+            "We're sorry, but we were unable to process your request at this time. "
+            "Please resend your order and we'll be happy to help."
+        )
 
 
 # Run your test scenarios by writing them here. Make sure to keep track of them.
@@ -612,7 +985,7 @@ def search_quote_history(search_terms: List[str], limit: int = 5) -> List[Dict]:
 def run_test_scenarios():
     
     print("Initializing Database...")
-    init_database()
+    init_database(db_engine)
     try:
         quote_requests_sample = pd.read_csv("quote_requests_sample.csv")
         quote_requests_sample["request_date"] = pd.to_datetime(
@@ -637,6 +1010,9 @@ def run_test_scenarios():
     ############
     ############
     ############
+    # Build the 4-agent system once up front so any configuration error surfaces
+    # before the request loop starts.
+    get_orchestrator()
 
     results = []
     for idx, row in quote_requests_sample.iterrows():
@@ -659,7 +1035,7 @@ def run_test_scenarios():
         ############
         ############
 
-        # response = call_your_multi_agent_system(request_with_date)
+        response = call_your_multi_agent_system(request_with_date)
 
         # Update state
         report = generate_financial_report(request_date)
